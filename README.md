@@ -4,7 +4,7 @@ A SillyTavern extension that translates chat messages using your configured LLM 
 
 ## Features
 
-- **LLM-Powered Translation**: Uses your existing LLM API connections (via Connection Profiles) for translation
+- **LLM-Powered Translation**: Uses your current SillyTavern API settings or any Connection Profile for translation
 - **Customizable Prompts**: Create and manage multiple prompt presets with placeholders
 - **Auto Mode**: Automatically translate incoming/outgoing messages
 - **Manual Translation**: On-demand translation via message buttons or slash commands
@@ -50,7 +50,7 @@ Create custom translation prompts using placeholders:
 | Option | Description |
 |--------|-------------|
 | **Target Language** | The language to translate messages into |
-| **Connection Profile** | Which LLM API to use for translation |
+| **Connection Profile** | Which LLM API to use for translation ("Use current API settings" uses SillyTavern's active API, model, and preset) |
 | **Auto Mode** | When to automatically translate |
 | **Prompt Preset** | Which translation prompt template to use |
 | **Filter Code Block** | Extract text from code blocks in responses |

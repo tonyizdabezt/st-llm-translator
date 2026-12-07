@@ -2,7 +2,7 @@
 import { extension_settings, getContext, loadExtensionSettings } from "../../../extensions.js";
 import { eventSource, event_types, main_api, saveSettingsDebounced, substituteParams, updateMessageBlock } from "../../../../script.js";
 import { ConnectionManagerRequestService } from "../../shared.js";
-import { oai_settings } from "../../../openai.js";
+import { createGenerationParameters, oai_settings } from "../../../openai.js";
 import { getPresetManager } from "../../../preset-manager.js";
 import { SlashCommand } from "../../../slash-commands/SlashCommand.js";
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from "../../../slash-commands/SlashCommandArgument.js";
@@ -10,6 +10,7 @@ import { SlashCommandParser } from "../../../slash-commands/SlashCommandParser.j
 
 const extensionName = "st-llm-translator";
 const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
+let connectionManagerAvailable = false;
 
 const autoModeOptions = {
     NONE: 'none',
@@ -147,10 +148,6 @@ async function autoTranslateIncoming(messageId) {
         return;
     }
 
-    if (!extension_settings[extensionName].profileId) {
-        return;
-    }
-
     const originalText = message.mes;
     if (!originalText?.trim()) {
         return;
@@ -184,10 +181,6 @@ async function autoTranslateOutgoing(messageId) {
     }
 
     if (message.extra?.llm_translated) {
-        return;
-    }
-
-    if (!extension_settings[extensionName].profileId) {
         return;
     }
 
@@ -335,13 +328,51 @@ async function announcePrompt(prompt, profileId) {
     return chat.map(m => typeof m.content === 'string' ? m.content : '').join('\n\n');
 }
 
+async function sendTranslationRequest(profileId, rawPrompt, maxTokens) {
+    if (profileId && connectionManagerAvailable) {
+        const prompt = await announcePrompt(rawPrompt, profileId);
+        return ConnectionManagerRequestService.sendRequest(
+            profileId,
+            prompt,
+            maxTokens,
+            undefined,
+            getProfileRequestOverrides(profileId)
+        );
+    }
+
+    const context = getContext();
+    if (context.mainApi === 'openai') {
+        const messages = [{ role: 'user', content: rawPrompt }];
+        await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, { chat: messages, dryRun: false });
+        const oai = { ...context.chatCompletionSettings };
+        if (maxTokens) oai.openai_max_tokens = maxTokens;
+        const { generate_data } = await createGenerationParameters(oai, context.getChatCompletionModel(), 'quiet', messages);
+        return context.ChatCompletionService.sendRequest({ ...generate_data, stream: false }, true);
+    }
+
+    if (context.mainApi === 'textgenerationwebui') {
+        const tc = context.TextCompletionService;
+        const instruct = context.powerUserSettings.instruct;
+        const promptData = {
+            prompt: instruct.enabled ? tc.constructPrompt([{ role: 'user', content: rawPrompt }], instruct) : rawPrompt,
+            dryRun: false,
+        };
+        await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, promptData);
+        // an empty preset keeps the live sampler settings
+        const data = tc.presetToGeneratePayload({ genamt: maxTokens }, {}, tc.createRequestData({
+            stream: false,
+            prompt: promptData.prompt,
+            max_tokens: maxTokens,
+            api_type: context.textCompletionSettings.type,
+        }));
+        return tc.processRequest(data, {}, true);
+    }
+
+    throw new Error('Connect a Chat Completion or Text Completion API, or pick a Connection Profile.');
+}
+
 async function translateText(text) {
     const settings = extension_settings[extensionName];
-
-    if (!settings.profileId) {
-        toastr.error("Please select a Connection Profile first", "LLM Translator");
-        return null;
-    }
 
     if (!settings.targetLanguage) {
         toastr.error("Please set a target language first", "LLM Translator");
@@ -354,31 +385,27 @@ async function translateText(text) {
         return null;
     }
 
-    let prompt = preset.prompt
+    const prompt = preset.prompt
         .replace(/\{\{language\}\}/g, settings.targetLanguage)
         .split(/\{\{targetmessage\}\}/)
         .map(part => substituteParams(part))
         .join(text);
 
     try {
-        prompt = await announcePrompt(prompt, settings.profileId);
-
-        const result = await ConnectionManagerRequestService.sendRequest(
+        const result = await sendTranslationRequest(
             settings.profileId,
             prompt,
-            settings.maxTokens || 1024,
-            undefined,
-            getProfileRequestOverrides(settings.profileId)
+            settings.maxTokens || 1024
         );
 
-        let translation = result?.content || result?.text || result;
+        let translation = typeof result === 'string' ? result : (result?.content ?? result?.text ?? '');
 
         translation = extractFromCodeBlock(translation);
 
         return translation;
     } catch (error) {
         console.error(`[${extensionName}] Translation error:`, error);
-        toastr.error(`Translation failed: ${error.message}`, "LLM Translator");
+        toastr.error(`Translation failed: ${error.cause?.message ?? error.message}`, "LLM Translator");
     }
 }
 
@@ -445,16 +472,24 @@ function initConnectionDropdown() {
     try {
         ConnectionManagerRequestService.handleDropdown(
             "#llm_translator_profile",
-            extension_settings[extensionName].profileId,
-            onProfileChange,  // onChange
-            onProfileChange,  // onCreate
-            () => {},         // onUpdate
-            onProfileChange   // onDelete
+            extension_settings[extensionName].profileId || "",
+            onProfileChange,
+            () => {},
+            () => {},
+            (profile) => {
+                if (extension_settings[extensionName].profileId === profile?.id) {
+                    onProfileChange(null);
+                }
+            }
         );
+        $('#llm_translator_profile option[value=""]')
+            .text('Use current API settings')
+            .attr('data-i18n', 'Use current API settings');
+        connectionManagerAvailable = true;
     } catch (error) {
         console.warn(`[${extensionName}] Connection Manager not available:`, error.message);
-        $("#llm_translator_profile_block").html(
-            '<p class="error"><small>⚠️ Connection Manager extension is required but not available.</small></p>'
+        $("#llm_translator_profile").replaceWith(
+            '<small class="llm_translator_help">Using current API settings. Enable the Connection Manager extension to pick a profile.</small>'
         );
     }
 }
